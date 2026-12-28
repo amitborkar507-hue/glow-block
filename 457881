@@ -1,0 +1,60 @@
+// Cloudflare Worker + D1 (binding name: DB)
+const HEADERS = {
+  'Access-Control-Allow-Origin': 'https://amitborkar507-hue.github.io',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Player-Id',
+  'Content-Type': 'application/json'
+};
+const reply = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: HEADERS });
+const BOARD = /^(classic|daily-\d{4}-\d{1,2}-\d{1,2})(_[a-z0-9]{1,12})?$/;
+
+const ID = /^[a-z0-9]{8,32}$/;
+const text = (v, re) => typeof v === 'string' && re.test(v);
+
+// best-effort limit: 30 score posts per minute per address (kept in memory, per server instance)
+const hits = new Map();
+function limited(ip) {
+  const now = Date.now();
+  if (hits.size > 5000) hits.clear();
+  let h = hits.get(ip);
+  if (!h || now - h.start > 60000) hits.set(ip, h = { start: now, n: 0 });
+  return ++h.n > 30;
+}
+
+async function handle(req, env) {
+    const url = new URL(req.url);
+    if (req.method === 'OPTIONS') return new Response(null, { headers: HEADERS });
+
+    if (req.method === 'POST' && url.pathname === '/score') {
+      if (limited(req.headers.get('CF-Connecting-IP') || 'local')) return reply({ error: 'slow down' }, 429);
+      const raw = await req.text();
+      if (raw.length > 1024) return reply({ error: 'too large' }, 413);
+      let b;
+      try { b = JSON.parse(raw); } catch (e) { return reply({ error: 'bad json' }, 400); }
+      const name = typeof b?.name === 'string' ? b.name.replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 16) : '';
+      if (!text(b?.board, BOARD) || !text(b?.id, ID) || !name ||
+          !Number.isInteger(b.score) || b.score < 1 || b.score > 1000000) return reply({ error: 'bad data' }, 400);
+      await env.DB.prepare(
+        `INSERT INTO scores (board, id, name, score) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(board, id) DO UPDATE SET name = ?3, score = MAX(score, ?4)`
+      ).bind(b.board, b.id, name, b.score).run();
+      return reply({ ok: true });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/top') {
+      const board = url.searchParams.get('board'), me = req.headers.get('X-Player-Id');
+      if (!BOARD.test(board)) return reply({ error: 'bad board' }, 400);
+      const { results } = await env.DB.prepare(
+        'SELECT id, name, score FROM scores WHERE board = ?1 ORDER BY score DESC LIMIT 20').bind(board).all();
+      // never send other players' ids
+      return reply(results.map(r => ({ name: r.name, score: r.score, me: r.id === me })));
+    }
+    return reply({ error: 'not found' }, 404);
+}
+
+export default {
+  async fetch(req, env) {
+    try { return await handle(req, env); }
+    catch (e) { return reply({ error: 'server error' }, 500); }
+  }
+};
